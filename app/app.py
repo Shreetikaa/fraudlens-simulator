@@ -75,34 +75,91 @@ div.stButton > button[kind="primary"] {{ background: {TEAL}; color: #05201C; bor
 """, unsafe_allow_html=True)
 
 
+
 # ---------------------------------------------------------------- data + model
-@st.cache_resource(show_spinner="Loading model...")
+
+REQUIRED_FILES = [
+    MODELS / "mlp_weights.npz",
+    MODELS / "preprocessor.json",
+    MODELS / "model_config.json",
+    MODELS / "app_stream.parquet",
+]
+
+# Check that all required files exist
+missing_files = [file.name for file in REQUIRED_FILES if not file.is_file()]
+
+if missing_files:
+    st.error("Required project files are missing!")
+    st.write("Please check your GitHub models folder.")
+    for filename in missing_files:
+        st.write(f"- {filename}")
+    st.stop()
+
+
+@st.cache_resource(show_spinner="Loading trained model...")
 def load_model():
     from fraud.numpy_mlp import NumpyMLP
-    return (NumpyMLP(MODELS / "mlp_weights.npz"), Preprocessor.load(MODELS / "preprocessor.json"),
-            json.loads((MODELS / "model_config.json").read_text()))
+
+    model = NumpyMLP(MODELS / "mlp_weights.npz")
+    pre = Preprocessor.load(MODELS / "preprocessor.json")
+
+    cfg = json.loads(
+        (MODELS / "model_config.json").read_text()
+    )
+
+    return model, pre, cfg
 
 
-@st.cache_data(show_spinner="Scoring the transaction stream...")
+@st.cache_data(show_spinner="Scoring transaction stream...")
 def load_stream():
-    s = pd.read_parquet(MODELS / "app_stream.parquet").sort_values("Time", kind="mergesort").reset_index(drop=True)
+    s = pd.read_parquet(
+        MODELS / "app_stream.parquet"
+    )
+
+    s = s.sort_values(
+        "Time", kind="mergesort"
+    ).reset_index(drop=True)
+
     s = build_features(s)
+
     model, pre, _ = load_model()
+
     s["risk"] = model.predict(pre.transform(s))
+
     return s
 
 
-if not (MODELS / "mlp_weights.npz").exists():
-    st.error("The trained model is missing from the models folder.")
+# Load model and transaction data safely
+try:
+    model, pre, cfg = load_model()
+    stream = load_stream()
+
+    if "Class" not in stream.columns:
+        raise ValueError("The transaction data is missing the Class column.")
+
+    if "Time" not in stream.columns:
+        raise ValueError("The transaction data is missing the Time column.")
+
+    THR = float(cfg["threshold"])
+    n_test = int(cfg.get("n_test", 42559))
+
+    if not 0 < THR < 1:
+        raise ValueError("Invalid fraud threshold in model_config.json.")
+
+    if n_test <= 0 or n_test > len(stream):
+        raise ValueError("Invalid test size in model_config.json.")
+
+    test = stream.iloc[-n_test:]
+    test_idx = test.index.to_numpy()
+
+    fraud_idx = test_idx[test.Class.to_numpy() == 1]
+    legit_idx = test_idx[test.Class.to_numpy() == 0]
+
+except Exception as e:
+    st.error("FraudLens could not load the model or transaction data.")
+    st.exception(e)
     st.stop()
 
-model, pre, cfg = load_model()
-stream = load_stream()
-THR = float(cfg["threshold"])
-n_test = int(cfg.get("n_test", 42559))
-test = stream.iloc[-n_test:]
-test_idx = test.index.to_numpy()
-fraud_idx, legit_idx = test_idx[test.Class.to_numpy() == 1], test_idx[test.Class.to_numpy() == 0]
 
 
 def level_of(p):
